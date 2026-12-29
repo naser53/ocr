@@ -136,7 +136,8 @@ def blocks(quads, rtl):
         gap = max(f[1], g[1]) - min(f[3], g[3])
         # A line without tall or hanging letters looks lower than it is; aligned edges make up for that.
         aligned = min(abs(f[0] - g[0]), abs(f[2] - g[2]), abs(f[0] + f[2] - g[0] - g[2]) / 2) < 0.2 * hi
-        if gap > 0.85 * (hi if aligned and hi < 1.4 * lo else lo) or gap < -0.6 * lo:
+        limit = 1.05 * (lo + hi) / 2 if aligned and hi < 1.4 * lo else 0.85 * lo
+        if gap > limit or gap < -0.6 * lo:
             return False
         return overlap(f[0], f[2], g[0], g[2]) > 0.5
 
