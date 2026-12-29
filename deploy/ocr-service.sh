@@ -120,6 +120,7 @@ settings() {
     install -d -m 755 "$DIR/config"
     install -d -m 700 -o 10001 -g 10001 "$DIR/data"
     if [ ! -s "$DIR/config/keys" ]; then
+        : > "$STATE/new-keys"
         if [ -n "${OCR_KEYS_FROM:-}" ]; then cat "$OCR_KEYS_FROM"; else
             printf 'gap:%s\nchatalk:%s\n' "$(random_key)" "$(random_key)"
         fi > "$DIR/config/keys"
@@ -182,7 +183,7 @@ service() {
 web() {  # HTTPS in front of the service
     local ip=$1 port tls
     if docker inspect "$WEB" >/dev/null 2>&1; then docker rm -f "$WEB" >/dev/null; fi
-    port=443 tls=$'issuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t\tissuer internal'
+    port=443 tls=$'issuer acme {\n\t\t\tprofile shortlived\n\t\t\tdisable_tlsalpn_challenge\n\t\t}\n\t\tissuer internal'
     if busy 80 || busy 443; then
         port=8443 tls='issuer internal'
         say "Ports 80/443 belong to another program on this server; it is left alone. Using port $port."
@@ -225,6 +226,8 @@ C
     done
     curl -fsk --noproxy '*' -m 5 --connect-to "$ip:$port:127.0.0.1:$port" "https://$ip:$port/v1/health" >/dev/null ||
         { docker logs --tail 20 "$WEB" >&2; die "HTTPS does not answer."; }
+    [ "$port" != 443 ] || { say "No trusted certificate yet. What happened:"
+        docker logs "$WEB" 2>&1 | grep -E 'acme|obtain' | grep -v 'creating new account' | cut -c1-700 | tail -n 14; }
 }
 
 trusted() { curl -fs --noproxy '*' -m 5 --connect-to "$1:$2:127.0.0.1:$2" "https://$1:$2/v1/health" >/dev/null; }
@@ -277,7 +280,7 @@ install_all() {
     [ "$ip" = local ] || web "$ip"
     step "Done"
     status
-    show_keys
+    if [ -e "$STATE/new-keys" ]; then show_keys; rm -f "$STATE/new-keys"; else say "The API keys are unchanged; to see them: sudo ocr-service keys"; fi
     say "Later:  sudo ocr-service status | keys | add-key NAME | uninstall"
 }
 
