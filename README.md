@@ -6,6 +6,9 @@
 - [سند API](docs/api-v1.md)
 - [نتیجه‌ی تست‌ها](docs/bench-results.md)
 
+
+نصب روی سرور، به‌روزرسانی و پاک‌سازی: [docs/install.md](docs/install.md)
+
 ## اجرا برای توسعه
 
 ```bash

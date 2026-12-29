@@ -1,0 +1,6 @@
+*
+!requirements.lock
+!fonts
+!models
+!ocr_service
+**/__pycache__
