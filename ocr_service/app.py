@@ -9,23 +9,26 @@ import html
 import logging
 import secrets
 import time
-from typing import Literal
+from typing import Annotated, Literal
 
 import cv2
+import numpy as np
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 
 from . import result
 from .config import Config
 from .engines.base import DeadlineExceeded, EngineError
-from .image import ImageError, decode
+from .geometry import size
+from .image import ImageError, decode, encode
 from .jobs import Busy, Jobs
+from .render import render
 from .store import Cache, Usage
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 log = logging.getLogger("ocr")
 
 # code: (HTTP status, retryable)
@@ -53,6 +56,85 @@ class OcrOptions(Options):
     words: StrictBool = True
     style: StrictBool = True
     merge_fragments: StrictBool = True
+
+
+Number = Annotated[float, Field(allow_inf_nan=False)]
+Polygon = Annotated[list[Annotated[list[Number], Field(min_length=2, max_length=2)]], Field(min_length=4, max_length=4)]
+Colour = Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")]
+FontSize = Annotated[float, Field(ge=1, le=1000)]
+
+
+class Override(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    font_size_px: FontSize | None = None
+    bold: StrictBool | None = None
+    italic: StrictBool | None = None
+    underline: StrictBool | None = None
+    text_color: Colour | None = None
+    background_color: Colour | None = None
+
+
+class GivenStyle(Override):
+    """The plain values of a `style` object from `ocr`; what is unknown there is absent here."""
+    model_config = ConfigDict(extra="ignore")
+    slant_deg: Annotated[float, Field(ge=-90, le=90)] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def plain(cls, v):
+        if not isinstance(v, dict) or not all(isinstance(x, dict) for x in v.values()):
+            raise ValueError("send the `style` object of `ocr` unchanged, or use `override`")
+        return {k: x.get("value") for k, x in v.items() if x.get("status") == "ok"}
+
+
+class RenderItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Annotated[str, Field(min_length=1, max_length=200)]
+    polygon: Polygon | None = None
+    lines: Annotated[list[Polygon], Field(min_length=1, max_length=200)] | None = None
+    text: Annotated[str, Field(max_length=5000)]
+    direction: Literal["rtl", "ltr", "auto"] = "auto"
+    align: Literal["start", "center", "end"] = "start"
+    style: GivenStyle = Field(default_factory=lambda: GivenStyle.model_construct())
+    override: Override = Field(default_factory=Override)
+
+    @field_validator("text")
+    @classmethod
+    def one_line(cls, v):
+        if any(ord(c) < 32 and c != "\t" or c in "\x7f\u2028\u2029" for c in v):
+            raise ValueError("line breaks and control characters are not allowed")
+        return v
+
+    @model_validator(mode="after")
+    def one_place(self):
+        if (self.polygon is None) == (self.lines is None):
+            raise ValueError("send either `polygon` or `lines`")
+        return self
+
+    def quads(self, shape):
+        out = [np.float32(q) for q in self.lines or [self.polygon]]
+        far = max(shape[:2])
+        for q in out:
+            w, h = size(q)
+            if np.abs(q).max() > 2 * far or not cv2.isContourConvex(q) or min(w, h) < 3 or w > 300 * h:
+                raise ApiError("invalid_options", f"items: the polygon of {self.id[:50]!r} is not a usable box.")
+        return out
+
+
+class RenderOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: Annotated[list[RenderItem], Field(min_length=1, max_length=500)]
+    output_format: Literal["png", "jpeg", "webp"] = "png"
+    quality: Annotated[int, Field(ge=1, le=100, strict=True)] = 90
+    response: Literal["json", "image"] = "json"
+
+    @model_validator(mode="after")
+    def unique(self):
+        if len({x.id for x in self.items}) < len(self.items):
+            raise ValueError("every item needs its own `id`")
+        if sum(len(x.lines or [1]) for x in self.items) > 1000:
+            raise ValueError("more than 1000 lines in all items together")
+        return self
 
 
 def default_engines(cfg):
@@ -177,15 +259,37 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
             where = ".".join(map(str, first["loc"]))
             raise ApiError("invalid_options", f"{where + ': ' if where else ''}{first['msg']}") from None
 
-    async def recognise(request, kind, model, make):
+    @contextlib.asynccontextmanager
+    async def counted(request, kind):
+        """Check the key and count the request, failed ones too."""
         name = caller(request)
         if name is None:
             raise ApiError("unauthorized", "The admin key only reads usage.")
-        began = time.monotonic()
         ok = False
         try:
             if state["status"] != "ok":
                 raise ApiError("starting", "The models are not ready.")
+            yield name
+            ok = True
+        finally:
+            await asyncio.to_thread(state["usage"].add, name, kind, *([] if ok else ["errors"]))
+
+    async def run(request, work, began):
+        try:
+            return await jobs.run(work, began + cfg.timeout)
+        except Busy:
+            raise ApiError("busy", "The queue is full, try again later.") from None
+        except DeadlineExceeded:
+            raise ApiError("timeout", f"Not finished within {cfg.timeout:g} seconds.") from None
+        except ImageError as e:
+            raise ApiError(e.code, str(e)) from None
+        except EngineError:
+            log.exception("%s engine error", request.state.request_id)
+            raise ApiError("engine_error", "The OCR engine failed.") from None
+
+    async def recognise(request, kind, model, make):
+        began = time.monotonic()
+        async with counted(request, kind) as name:
             data, opts = await form(request, model)
             chosen = cfg.engine if opts.engine == "default" else opts.engine
             engine = state["engines"].get(chosen)
@@ -199,24 +303,11 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
                     img = decode(data, cfg.max_pixels)
                     check()
                     return make(engine, img, opts, check)
-                try:
-                    body = await jobs.run(work, began + cfg.timeout)
-                except Busy:
-                    raise ApiError("busy", "The queue is full, try again later.") from None
-                except DeadlineExceeded:
-                    raise ApiError("timeout", f"Not finished within {cfg.timeout:g} seconds.") from None
-                except ImageError as e:
-                    raise ApiError(e.code, str(e)) from None
-                except EngineError:
-                    log.exception("%s engine error", request.state.request_id)
-                    raise ApiError("engine_error", "The OCR engine failed.") from None
+                body = await run(request, work, began)
                 if opts.cache:
                     cache.put(key, body)
-            ok = True
             return reply(request, {"engine": {"name": engine.name, "model": engine.model}, "cached": hit,
                                    "duration_ms": round((time.monotonic() - began) * 1000), **body})
-        finally:
-            await asyncio.to_thread(state["usage"].add, name, kind, *([] if ok else ["errors"]))
 
     @app.post("/v1/extract")
     async def extract(request: Request):
@@ -234,6 +325,30 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
     @app.post("/v1/ocr")
     async def ocr(request: Request):
         return await recognise(request, "ocr", OcrOptions, read_page)
+
+    @app.post("/v1/render")
+    async def render_page(request: Request):
+        began = time.monotonic()
+        async with counted(request, "render"):
+            data, opts = await form(request, RenderOptions)
+
+            def work(check):
+                img = decode(data, cfg.max_pixels)
+                items = [{"id": x.id, "quads": x.quads(img.shape), "text": x.text, "direction": x.direction, "align": x.align,
+                          "style": x.style.model_dump(), "override": x.override.model_dump()} for x in opts.items]
+                check()
+                done = render(img, items, check)
+                check()
+                return img.shape, encode(img, opts.output_format, opts.quality), done
+            shape, file, done = await run(request, work, began)
+            if opts.response == "image":
+                return Response(file, media_type="image/" + opts.output_format,
+                                headers={"X-Request-Id": request.state.request_id})
+            return reply(request, {
+                "duration_ms": round((time.monotonic() - began) * 1000),
+                "image": {"width": shape[1], "height": shape[0], "format": opts.output_format,
+                          "data_base64": await asyncio.to_thread(lambda: base64.b64encode(file).decode())},
+                "items": done})
 
     @app.get("/v1/health")
     async def health():

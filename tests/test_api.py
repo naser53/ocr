@@ -211,3 +211,45 @@ def test_not_ready(tmp_path):
         r = c.get("/v1/health")
         assert r.status_code == 503 and r.json()["status"] == "error"
         check_error(post(c), 503, "starting", True)
+
+
+BOX = [[620, 80], [980, 80], [980, 140], [620, 140]]
+
+
+def test_render(make):
+    c, _ = make()
+    item = {"id": "a", "polygon": BOX, "text": "سلام", "override": {"text_color": "#FF0000"},
+            "style": {**unknown_style(), "bold": value(True, 0.8)}}
+    r = post(c, "/v1/render", options={"items": [item, {"id": "b", "polygon": [[10, 10], [90, 10], [90, 40], [10, 40]], "text": ""}]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert [x["status"] for x in body["items"]] == ["ok", "erased"] and body["items"][1]["font_size_px"] is None
+    im = Image.open(io.BytesIO(base64.b64decode(body["image"]["data_base64"])))
+    assert im.format == "PNG" and im.size == (1080, 720) == (body["image"]["width"], body["image"]["height"])
+    a = np.asarray(im).astype(int)
+    ys, xs = np.nonzero(a[:, :, 1] < 100)
+    assert len(xs) > 100 and xs.min() > 700 and 960 < xs.max() < 985 and ys.min() > 75 and ys.max() < 150  # starts at the right
+    for fmt in ("png", "jpeg", "webp"):
+        r = post(c, "/v1/render", options={"items": [item], "response": "image", "output_format": fmt})
+        assert r.headers["content-type"] == "image/" + fmt and Image.open(io.BytesIO(r.content)).format == fmt.upper()
+        assert r.headers["x-request-id"]
+    day = c.get("/v1/usage", headers=AUTH).json()["keys"][0]["days"][0]
+    assert day["render"] == 4 and day["errors"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"text": "a\nb"}, {"polygon": BOX[:3]}, {"polygon": None}, {"lines": [BOX]}, {"override": {"text_color": "red"}},
+    {"override": {"font_size_px": 0}}, {"override": {"slant_deg": 3}}, {"style": {"bold": True}}, {"align": "left"},
+    {"polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}, {"polygon": [[0, 0], [90, 90], [90, 0], [0, 90]]},
+    {"polygon": [[0, 0], [1e9, 0], [1e9, 50], [0, 50]]}, {"text": None}, {"x": 1}])
+def test_render_rejects(make, change):
+    c, _ = make()
+    check_error(post(c, "/v1/render", options={"items": [{"id": "a", "polygon": BOX, "text": "x", **change}]}), 400, "invalid_options")
+
+
+def test_render_needs_items_with_own_ids(make):
+    c, _ = make()
+    check_error(post(c, "/v1/render", options={}), 400, "invalid_options")
+    item = {"id": "a", "polygon": BOX, "text": "x"}
+    check_error(post(c, "/v1/render", options={"items": [item, item]}), 400, "invalid_options")
+    check_error(post(c, "/v1/render", options={"items": [item]}, headers={}), 401, "unauthorized")

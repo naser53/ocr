@@ -43,3 +43,17 @@ def decode(data, max_pixels=20_000_000):
         return np.asarray(im.convert("RGB"))[:, :, ::-1].copy()
     except Exception:
         raise ImageError("invalid_image", "The image file is damaged.") from None
+
+
+def encode(img, fmt, quality=90):
+    b, kw = io.BytesIO(), {}
+    if fmt == "png":
+        kw = {"compress_level": 3}
+    elif fmt == "jpeg":
+        kw = {"quality": quality, "subsampling": 0 if quality >= 90 else 2}
+    else:
+        kw = {"quality": quality, "method": 3}
+        if max(img.shape[:2]) > 16383:
+            raise ImageError("invalid_options", "webp allows at most 16383 pixels per side.")
+    Image.fromarray(img[:, :, ::-1]).save(b, fmt.upper(), **kw)
+    return b.getvalue()
