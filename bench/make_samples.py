@@ -1,4 +1,4 @@
-"""Synthetic Persian test images with known text. Usage: make_samples.py FONT_DIR OUT_DIR [holdout]"""
+"""Synthetic Persian test images with known text. Usage: python -m bench.make_samples FONT_DIR OUT_DIR [holdout]"""
 import json
 import os
 import random

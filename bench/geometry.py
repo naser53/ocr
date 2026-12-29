@@ -1,5 +1,5 @@
 """Box and angle accuracy on lines whose true corners are known.
-Usage: geometry.py MODEL_DIR FONT_DIR [DEBUG_DIR]"""
+Usage: python -m bench.geometry MODEL_DIR FONT_DIR [DEBUG_DIR]"""
 import sys
 import time
 
@@ -7,8 +7,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from ppocr import PPOCR, angle
-from run import dist, norm
+from ocr_service.engines.ppocr import PPOCR
+from ocr_service.geometry import angle
+from .run import dist, norm
 
 MODELS, FONTS = sys.argv[1:3]
 DEBUG = sys.argv[3] if len(sys.argv) > 3 else None
@@ -46,8 +47,7 @@ def iou(a, b):
 
 
 def main():
-    ocr = PPOCR(f"{MODELS}/pp-ocrv5_mobile_det.onnx", f"{MODELS}/arabic_pp-ocrv5_mobile_rec.onnx",
-                f"{MODELS}/arabic_dict.txt")
+    ocr = PPOCR(MODELS)
     print("| case | found | corner order ok | angle err max | corner err mean/max (% of height) | IoU min | CER | s |")
     print("|---|---|---|---|---|---|---|---|")
     tot = []
@@ -60,17 +60,17 @@ def main():
             dt = time.perf_counter() - t
             ang, cor, ious, cers, ordered, found = [], [], [], [], 0, 0
             for q, text in zip(truth, LINES):
-                best = max(res, key=lambda r: iou(r[0], q), default=None)
-                if best is None or iou(best[0], q) < 0.3:
+                best = max(res, key=lambda r: iou(r.quad, q), default=None)
+                if best is None or iou(best.quad, q) < 0.3:
                     cers.append(1.0)
                     continue
                 found += 1
-                e = (angle(best[0]) - angle(q) + 180) % 360 - 180
+                e = (angle(best.quad) - angle(q) + 180) % 360 - 180
                 h = np.linalg.norm(q[0] - q[3])
-                c = np.linalg.norm(np.float32(best[0]) - q, axis=1) / h
+                c = np.linalg.norm(np.float32(best.quad) - q, axis=1) / h
                 ordered += abs(e) < 45
-                ang.append(abs(e)), cor.append(c), ious.append(iou(best[0], q))
-                cers.append(dist(norm(text), norm(best[1])) / len(norm(text)))
+                ang.append(abs(e)), cor.append(c), ious.append(iou(best.quad, q))
+                cers.append(dist(norm(text), norm(best.text)) / len(norm(text)))
             extra = f" +{len(res) - found} extra" if len(res) > found else ""
             print(f"| {size}px {case} | {found}/{len(truth)}{extra} | {ordered}/{len(truth)} | {max(ang, default=0):.2f}° | "
                   f"{np.mean(cor):.0%} / {np.max(cor):.0%} | {min(ious, default=0):.2f} | {np.mean(cers):.0%} | {dt:.2f} |")
@@ -78,7 +78,7 @@ def main():
             if DEBUG:
                 for q in truth:
                     cv2.polylines(img, [np.int32(q)], True, (0, 170, 0), 1)
-                for q, *_ in res:
+                for q in (r.quad for r in res):
                     cv2.polylines(img, [np.int32(q)], True, (0, 0, 255), 2)
                     cv2.circle(img, tuple(int(v) for v in q[0]), 7, (255, 0, 0), -1)
                 cv2.imwrite(f"{DEBUG}/{size}_{case}.png", img)

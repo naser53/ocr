@@ -1,1 +1,7 @@
 __pycache__/
+.pytest_cache/
+.venv/
+/data/
+/models/*
+!/models/SHA256SUMS
+!/models/script.onnx

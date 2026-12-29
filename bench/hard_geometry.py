@@ -1,14 +1,15 @@
 """Lines at different angles in one image, on plain and busy backgrounds.
-Usage: hard_geometry.py MODEL_DIR FONT_DIR OUT_DIR"""
+Usage: python -m bench.hard_geometry MODEL_DIR FONT_DIR OUT_DIR"""
 import sys
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from geometry import iou
-from ppocr import PPOCR, angle
-from run import dist, norm
+from .geometry import iou
+from ocr_service.engines.ppocr import PPOCR
+from ocr_service.geometry import angle
+from .run import dist, norm
 
 MODELS, FONTS, OUT = sys.argv[1:4]
 ITEMS = [("جلسه فردا برگزار می‌شود", 330, 200, 25), ("باران شدیدی در راه است", 950, 220, -18),
@@ -29,7 +30,7 @@ def background(kind):
 
 
 def main():
-    ocr = PPOCR(f"{MODELS}/pp-ocrv5_mobile_det.onnx", f"{MODELS}/arabic_pp-ocrv5_mobile_rec.onnx", f"{MODELS}/arabic_dict.txt")
+    ocr = PPOCR(MODELS)
     font = ImageFont.truetype(f"{FONTS}/Vazirmatn.ttf", 40)
     for kind in ("plain", "gradient", "busy"):
         img, truth = background(kind), []
@@ -46,12 +47,12 @@ def main():
         res = ocr(img)
         print(kind, "- boxes:", len(res), "of", len(ITEMS))
         for (text, *_, a), q in zip(ITEMS, truth):
-            b = max(res, key=lambda r: iou(r[0], q))
-            e = abs((angle(b[0]) - a + 180) % 360 - 180)
-            c = np.linalg.norm(b[0] - q, axis=1).max() / np.linalg.norm(q[0] - q[3])
-            print(f"  {a:>4}°: angle err {e:.2f}°, worst corner {c:.0%} of height, IoU {iou(b[0], q):.2f}, "
-                  f"CER {dist(norm(text), norm(b[1])) / len(norm(text)):.0%}")
-        for q, *_ in res:
+            b = max(res, key=lambda r: iou(r.quad, q))
+            e = abs((angle(b.quad) - a + 180) % 360 - 180)
+            c = np.linalg.norm(b.quad - q, axis=1).max() / np.linalg.norm(q[0] - q[3])
+            print(f"  {a:>4}°: angle err {e:.2f}°, worst corner {c:.0%} of height, IoU {iou(b.quad, q):.2f}, "
+                  f"CER {dist(norm(text), norm(b.text)) / len(norm(text)):.0%}")
+        for q in (r.quad for r in res):
             cv2.polylines(img, [np.int32(q)], True, (0, 0, 255), 2)
             cv2.circle(img, tuple(int(v) for v in q[0]), 7, (255, 0, 0), -1)
         cv2.imwrite(f"{OUT}/hard_{kind}.png", img)
