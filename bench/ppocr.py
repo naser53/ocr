@@ -91,10 +91,18 @@ def visual_to_logical(t):
 
 
 class PPOCR:
-    def __init__(self, det, rec, chars, threads=1, max_side=1280, stretch=1.6, unclip=1.5, margin=0.15):
+    def __init__(self, det, rec, chars, threads=1, max_side=1280, stretch=1.6, unclip=1.5, margin=0.15,
+                 latin=None, latin_chars=None, min_conf=0.4):
         self.det, self.rec = session(det, threads), session(rec, threads)
-        self.chars = [""] + open(chars, encoding="utf-8").read().split("\n")[:747] + [" "]
+        self.chars = self.load_chars(chars)
+        # Optional second reader for lines that turn out to be Latin.
+        self.latin = (session(latin, threads), self.load_chars(latin_chars)) if latin else None
+        self.min_conf = min_conf
         self.max_side, self.stretch, self.unclip, self.margin = max_side, stretch, unclip, margin
+
+    @staticmethod
+    def load_chars(path):
+        return [""] + open(path, encoding="utf-8").read().rstrip("\n").split("\n") + [" "]
 
     def detect(self, img, thresh=0.3, box_thresh=0.6):
         h, w = img.shape[:2]
@@ -121,6 +129,33 @@ class PPOCR:
                 out.append(order_quad(q) * [w / nw, h / nh])
         return out
 
+    def find(self, img, min_skew=3.0):
+        """Refined quads in image coordinates. A skewed page is detected again after straightening it."""
+        quads = [refine(img, q) for q in self.detect(img)]
+        long = sorted((angle(q), size(q)[0]) for q in quads if size(q)[0] > 2.5 * size(q)[1])
+        if not long:
+            return quads
+        a, w = np.array(long).T
+        near = [w[np.abs((a - x + 90) % 180 - 90) < 5].sum() for x in a]
+        skew = float(a[int(np.argmax(near))])
+        # Lines at unrelated angles have no common skew: keep what the first pass found.
+        if abs(skew) < min_skew or max(near) < 0.6 * w.sum():
+            return quads
+        h, wd = img.shape[:2]
+        m = cv2.getRotationMatrix2D((wd / 2, h / 2), skew, 1)
+        c, s = abs(m[0, 0]), abs(m[0, 1])
+        nw, nh = math.ceil(wd * c + h * s), math.ceil(wd * s + h * c)
+        m[:, 2] += (nw - wd) / 2, (nh - h) / 2
+        flat = cv2.warpAffine(img, m, (nw, nh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        inv = cv2.invertAffineTransform(m)
+        # A box must sit mostly inside the real image, not in the added border.
+        out = []
+        for q in self.detect(flat):
+            q = cv2.transform(refine(flat, q)[None], inv)[0]
+            if 0 <= q[:, 0].mean() < wd and 0 <= q[:, 1].mean() < h:
+                out.append(q)
+        return out
+
     def recognize(self, img, q):
         """Read the text inside q; q must already be the right way up."""
         crop, _ = rectify(img, pad(q, self.margin * size(q)[1]))
@@ -129,14 +164,25 @@ class PPOCR:
         x = cv2.resize(crop, (tw, 48)).astype(np.float32) / 127.5 - 1
         if tw < 320:
             x = cv2.copyMakeBorder(x, 0, 0, 0, 320 - tw, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-        p = self.rec.run(None, {"x": x.transpose(2, 0, 1)[None]})[0][0]
+        x = x.transpose(2, 0, 1)[None]
+        text, conf = self.read(self.rec, self.chars, x)
+        if self.latin:
+            ar = sum("\u0600" <= c <= "\u06ff" for c in text)
+            if sum(c.isascii() and c.isalpha() for c in text) > ar:
+                t, c = self.read(*self.latin, x)
+                if c > conf - 0.1:
+                    return t, c
+        return visual_to_logical(text), conf
+
+    @staticmethod
+    def read(model, chars, x):
+        p = model.run(None, {"x": x})[0][0]
         ids, conf = p.argmax(1), p.max(1)
         keep = (ids != 0) & np.r_[True, ids[1:] != ids[:-1]]
-        text = "".join(self.chars[i] for i in ids[keep])
-        return visual_to_logical(text), float(conf[keep].mean()) if keep.any() else 0.0
+        return "".join(chars[i] for i in ids[keep]), float(conf[keep].mean()) if keep.any() else 0.0
 
     def __call__(self, img):
-        quads = [refine(img, q) for q in self.detect(img)]
+        quads = self.find(img)
         # Boxes that are nearly square take their direction from the long ones.
         long = [q for q in quads if size(q)[0] > 2 * size(q)[1]]
         if long:
@@ -173,7 +219,7 @@ class PPOCR:
             if flip:
                 a, b = b, a
             out[i] = b if b[2] > a[2] + 0.1 else a
-        res = [out[i] for i in range(len(quads))]
+        res = [out[i] for i in range(len(quads)) if out[i][2] >= self.min_conf and out[i][1].strip()]
         if not res:
             return res
         # Reading order: down the page as seen with the text upright.
