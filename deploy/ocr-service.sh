@@ -190,6 +190,8 @@ web() {  # HTTPS in front of the service
     fi
     step "HTTPS on https://$ip$([ "$port" = 443 ] || echo ":$port")"
     install -d -m 700 "$DIR/web" "$DIR/web/data" "$DIR/web/config"
+    # A stored self-made certificate would be used until it expires, without trying for a real one.
+    [ "$port" != 443 ] || rm -rf "$DIR/web/data/caddy/certificates/local"
     cat > "$DIR/web/Caddyfile" <<C
 {
 	admin off
