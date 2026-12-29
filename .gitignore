@@ -5,3 +5,4 @@ __pycache__/
 /models/*
 !/models/SHA256SUMS
 !/models/script.onnx
+!/models/style.onnx

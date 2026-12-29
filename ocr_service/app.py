@@ -25,7 +25,7 @@ from .image import ImageError, decode
 from .jobs import Busy, Jobs
 from .store import Cache, Usage
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 log = logging.getLogger("ocr")
 
 # code: (HTTP status, retryable)
@@ -60,7 +60,12 @@ def default_engines(cfg):
     return {"paddle": PPOCR(cfg.models, cfg.threads)}
 
 
-def create_app(cfg=None, engines=default_engines):
+def default_styler(cfg):
+    from .style import Style
+    return Style(cfg.models, cfg.threads)
+
+
+def create_app(cfg=None, engines=default_engines, styler=default_styler):
     cfg = cfg or Config.from_env()
     jobs, cache = Jobs(cfg.workers, cfg.max_waiting), Cache(cfg.cache_ttl)
     state = {"status": "starting", "engines": {}}
@@ -71,11 +76,11 @@ def create_app(cfg=None, engines=default_engines):
 
         def load():
             cv2.setNumThreads(cfg.threads)
-            return engines(cfg)
+            return engines(cfg), styler(cfg)
 
         async def start():
             try:
-                state["engines"] = await asyncio.get_running_loop().run_in_executor(jobs.pool, load)
+                state["engines"], state["styler"] = await asyncio.get_running_loop().run_in_executor(jobs.pool, load)
                 if cfg.engine not in state["engines"]:
                     raise RuntimeError(f"default engine {cfg.engine!r} is not available")
                 state["status"] = "ok"
@@ -218,10 +223,17 @@ def create_app(cfg=None, engines=default_engines):
         return await recognise(request, "extract", Options, lambda engine, img, o, check: {
             "text": result.text_of(result.arranged(engine(img, check=check)))})
 
+    def read_page(engine, img, o, check):
+        lines = engine(img, merge=o.merge_fragments, check=check)
+        if o.style:
+            for x in lines:
+                check()
+                x.style = state["styler"](img, x.quad, x.text)
+        return result.build(lines, img.shape, o.words, o.style)
+
     @app.post("/v1/ocr")
     async def ocr(request: Request):
-        return await recognise(request, "ocr", OcrOptions, lambda engine, img, o, check: result.build(
-            engine(img, merge=o.merge_fragments, check=check), img.shape, o.words, o.style))
+        return await recognise(request, "ocr", OcrOptions, read_page)
 
     @app.get("/v1/health")
     async def health():

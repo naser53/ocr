@@ -1,11 +1,8 @@
 """Turn engine lines into the stable v1 JSON (docs/api-v1.md)."""
 from . import layout
 from .geometry import angle, angle_diff
+from .style import unknown_style
 from .text import language, script
-
-STYLE = ("font_category", "font_name", "font_size_px", "bold", "italic", "slant_deg", "underline", "text_color",
-         "background_color")
-
 
 def arranged(lines):
     """Blocks of lines, both in reading order."""
@@ -30,16 +27,12 @@ def degrees(a):
     return 180.0 if a == -180 else a + 0.0
 
 
-def unknown_style():
-    """Style estimation is not built yet, so every value is honestly unknown."""
-    return {k: {"status": "unknown", "value": None, "confidence": 0.0} for k in STYLE}
-
-
 def direction(text):
     return "rtl" if script(text) == "Arab" else "ltr"
 
 
 def build(lines, shape, words=True, style=True):
+    """`style` False leaves the style out; lines without an estimate get `unknown` values."""
     blocks = arranged(lines)
     out_lines, out_blocks = [], []
     page = layout.main_angle([x.quad for x in lines])
@@ -56,7 +49,7 @@ def build(lines, shape, words=True, style=True):
                 # A short line gives no hint of its own; its paragraph often does.
                 "language": own if own != "und" or s != script("\n".join(y.text for y in members)) else lang,
                 "script": s, "direction": direction(x.text), "polygon": polygon(x.quad), "angle": a,
-                "merged_from": x.merged_from, "style": unknown_style() if style else None,
+                "merged_from": x.merged_from, "style": (x.style or unknown_style()) if style else None,
                 "words": [{
                     "id": f"{n}w{i}", "text": w.text, "confidence": round(w.confidence, 4), "language": language(w.text),
                     "script": script(w.text), "polygon": polygon(w.quad), "polygon_source": w.source, "angle": a,

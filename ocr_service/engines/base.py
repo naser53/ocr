@@ -18,6 +18,7 @@ class Line:
     words: list = field(default_factory=list)
     confidence: float = 0.0
     merged_from: int = 1
+    style: dict | None = None  # filled in by the service, not by the engine
 
     @property
     def text(self):

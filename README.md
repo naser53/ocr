@@ -41,4 +41,6 @@ python -m pytest
 
 ## مدل‌ها
 
-مدل‌های PP-OCRv5 از PaddleOCR هستند. `models/script.onnx` مدل کوچک خود این پروژه است که رقم فارسی و مرز فارسی/انگلیسی را تشخیص می‌دهد؛ کد آموزشش در `train/` است.
+مدل‌های PP-OCRv5 از PaddleOCR هستند. `models/script.onnx` مدل کوچک خود این پروژه است که رقم فارسی و مرز فارسی/انگلیسی را تشخیص می‌دهد؛ `models/style.onnx` نوع فونت (serif، sans یا دست‌خط) را تشخیص می‌دهد. کد آموزش هر دو در `train/` است و روی سرور آموزشی انجام نمی‌شود.
+
+فونت `fonts/Vazirmatn.ttf` با مجوز [OFL](fonts/OFL.txt) است.

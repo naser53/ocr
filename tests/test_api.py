@@ -12,6 +12,7 @@ from PIL import Image
 from ocr_service.app import create_app
 from ocr_service.config import Config
 from ocr_service.engines.base import Line, Word
+from ocr_service.style import unknown_style, value
 
 GAP, CHAT, ADMIN = "gap-key-0123456789", "chat-key-0123456789", "admin-key-0123456789"
 AUTH = {"Authorization": f"Bearer {GAP}"}
@@ -52,7 +53,7 @@ def make(tmp_path):
     def f(**kw):
         engine = Fake()
         cfg = Config(**{"keys": {"gap": GAP, "chatalk": CHAT}, "admin_key": ADMIN, "data": str(tmp_path), **kw})
-        c = TestClient(create_app(cfg, lambda _: {"paddle": engine}), raise_server_exceptions=False)
+        c = TestClient(create_app(cfg, lambda _: {"paddle": engine}, lambda _: lambda img, quad, text: {**unknown_style(), "bold": value(True, 0.8)}), raise_server_exceptions=False)
         c.__enter__()
         open_clients.append(c)
         while c.get("/v1/health").status_code != 200:
@@ -89,7 +90,8 @@ def test_ocr_shape(make):
     assert line["polygon"] == [[620, 80], [980, 80], [980, 140], [620, 140]] and line["angle"] == 0
     assert (line["id"], line["block"], line["script"], line["direction"]) == ("l1", "b1", "Arab", "rtl")
     assert [w["text"] for w in line["words"]] == ["سلام", "دنیا"] and line["words"][0]["polygon_source"] == "estimated"
-    assert line["style"]["bold"] == {"status": "unknown", "value": None, "confidence": 0.0}
+    assert line["style"]["bold"] == {"status": "ok", "value": True, "confidence": 0.8}
+    assert line["style"]["font_name"] == {"status": "unknown", "value": None, "confidence": 0.0}
     assert r["blocks"][0]["lines"] == ["l1"] and r["blocks"][0]["text"] == "سلام دنیا"
     r = post(c, options={"words": False, "style": False}).json()
     assert r["lines"][0]["words"] == [] and r["lines"][0]["style"] is None
@@ -204,7 +206,7 @@ def test_status_page(make):
 def test_not_ready(tmp_path):
     def broken(_):
         raise RuntimeError
-    with TestClient(create_app(Config(keys={"gap": GAP}, data=str(tmp_path)), broken)) as c:
+    with TestClient(create_app(Config(keys={"gap": GAP}, data=str(tmp_path)), broken, lambda _: None)) as c:
         time.sleep(0.1)
         r = c.get("/v1/health")
         assert r.status_code == 503 and r.json()["status"] == "error"
