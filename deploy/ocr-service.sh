@@ -158,7 +158,7 @@ service() {
     note "image $IMAGE:current"
     note "image $IMAGE:previous"
     # The classic builder keeps no build cache outside the image itself.
-    DOCKER_BUILDKIT=0 docker build ${OCR_BUILD_OPTIONS:-} --build-arg "BASE=$BASE" -t "$IMAGE:current" "$DIR/src" > "$STATE/build.log" 2>&1 ||
+    DOCKER_BUILDKIT=0 docker build --force-rm ${OCR_BUILD_OPTIONS:-} --build-arg "BASE=$BASE" -t "$IMAGE:current" "$DIR/src" >> "$STATE/build.log" 2>&1 ||
         { tail -n 20 "$STATE/build.log" >&2; die "building failed."; }
     docker network inspect "$NET" >/dev/null 2>&1 || { note "network $NET"; docker network create "$NET" >/dev/null; }
     step "Starting"
@@ -366,9 +366,12 @@ uninstall() {
                     else docker rmi "$what" >/dev/null 2>&1 || true; fi ;;
             esac
         done < <(cat "$STATE/added" 2>/dev/null)
-        # Layers of an interrupted build carry the label-free name <none>; only those of our own build are listed here.
+        # What a failed or interrupted build left behind has no name; the log of our own builds tells which it is.
         if [ -s "$STATE/build.log" ]; then
-            sed -n 's/^ ---> \([0-9a-f]\{12\}\)$/\1/p' "$STATE/build.log" | tac | while read -r what; do
+            sed -n 's/.* ---> Running in \([0-9a-f]\{12\}\).*/\1/p' "$STATE/build.log" | while read -r what; do
+                docker rm -f "$what" >/dev/null 2>&1
+            done
+            sed -n 's/^ ---> \([0-9a-f]\{12\}\).*$/\1/p' "$STATE/build.log" | tac | while read -r what; do
                 if [ "$(docker image inspect -f '{{len .RepoTags}}' "$what" 2>/dev/null)" = 0 ]; then docker rmi "$what" >/dev/null 2>&1 || true; fi
             done
         fi
