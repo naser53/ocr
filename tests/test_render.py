@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from ocr_service.render import render, base_direction
+from ocr_service.render import render, base_direction, readable, uneven
 
 from test_style import draw
 
@@ -88,3 +88,36 @@ def test_direction_and_edges():
     img = np.full((60, 60, 3), 255, np.uint8)
     for q in ([[-20, -10], [40, -10], [40, 20], [-20, 20]], [[70, 70], [100, 70], [100, 90], [70, 90]]):
         render(img, [item(np.float32(q), "test")])
+
+
+def hand(y, h, a=0.0, w=900, x=60):
+    t = np.radians(a)
+    u, v = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+    c = np.array([x + w / 2, y])
+    return np.float32([c + sx * u * w / 2 + sy * v * h / 2 for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+
+
+def test_uneven_handwriting_is_written_evenly():
+    img = np.full((800, 1000, 3), (190, 210, 220), np.uint8)
+    img[::50] = (200, 160, 100)
+    boxes = [(100, 80, 0), (200, 170, 1), (300, 150, -5), (400, 90, 0), (500, 80, 0), (600, 85, 0)]
+    lines = [hand(*b) for b in boxes]
+    for y, *_ in boxes:
+        cv2.putText(img, "some hand writing", (80, y + 20), cv2.FONT_HERSHEY_SIMPLEX, 2, (90, 90, 90), 6)
+    r = render(img, [item(lines, "این نامه با دست نوشته شده است و باید مرتب و خوانا باشد " * 3)])[0]
+    assert r["status"] == "ok" and 60 < r["font_size_px"] < 95
+    rows = (img.max(2) < 95).sum(1) > 12
+    starts = np.flatnonzero(np.diff(rows.astype(int)) == 1)
+    assert len(starts) >= 4 and rows.mean() < 0.75  # separate lines, not on top of each other
+    assert not (img.max(2) < 95)[:, 985:].any()  # away from the border
+
+
+def test_printed_paragraphs_are_not_taken_for_handwriting():
+    assert not uneven([hand(y, h) for y, h in ((100, 41), (178, 53), (256, 53), (334, 30))])
+    assert not uneven([hand(y, 50, a) for y, a in ((100, -4), (180, -2), (260, 0), (340, 2), (420, 4))])  # photo from the side
+
+
+def test_pale_text_becomes_readable():
+    assert readable("#8A8070", "#D0C0A8", 7) < "#40"
+    assert readable("#595D67", "#F4EEE3", 3) == "#595D67"
+    assert readable("#404040", "#101010", 3) > "#60"

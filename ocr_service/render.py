@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .geometry import pad, rectify, size
+from .geometry import angle, angle_diff, pad, rectify, size
 from .style import FONT, HEIGHT, colour, distance
 
 MIN_SIZE = 8.0
@@ -195,6 +195,90 @@ def shared_edges(quads):
     return out
 
 
+def across(quads):
+    """Unit vectors along and across lines at their middle angle, and where each line's centre lies across."""
+    a = math.radians(float(np.median([angle(q) for q in quads])))
+    u, v = np.array([math.cos(a), math.sin(a)]), np.array([-math.sin(a), math.cos(a)])
+    return u, v, np.array([q.mean(0) @ v for q in quads])
+
+
+def uneven(quads):
+    """Handwriting: boxes of very different height or angle, although the lines are alike."""
+    if len(quads) < 3:
+        return False
+    h = np.array([size(q)[1] for q in quads])
+    a = np.array([angle_diff(angle(q), angle(quads[0])) for q in quads])
+    mid = across(quads)[2]
+    # In a photo taken from the side the angle changes steadily from line to line; that is not handwriting.
+    off = np.abs(a - np.polyval(np.polyfit(mid, a, 1), mid)).max() if np.ptp(mid) > 1 else 0.0
+    return bool(h.max() > 1.5 * np.median(h) or off > 2 or h.max() > 1.25 * np.median(np.abs(np.diff(mid))))
+
+
+def ruled(quads, shape):
+    """The same number of lines as clean writing lines: one angle, one height, equal steps, one right and one left edge."""
+    u, v, mid = across(quads)
+    n = np.arange(len(quads))
+    steps = [(mid[j] - mid[i]) / (j - i) for i in n for j in n[i + 1:]]
+    step = float(np.median(steps))
+    if step <= 0:
+        return quads
+    start = float(np.median(mid - step * n))
+    ends = np.array([[(q @ u).min(), (q @ u).max()] for q in quads])
+    left, right = float(np.percentile(ends[:, 0], 20)), float(np.percentile(ends[:, 1], 80))
+    h, edge = 0.9 * step, 0.02 * shape[1]
+    out = []
+    for i in n:
+        y = start + step * i
+        # keep a margin to the border of the picture
+        x0, x1 = left, right
+        if abs(u[0]) > 0.7:
+            to_x = lambda x: (x * u + y * v)[0]
+            x0 += max(0.0, edge - to_x(x0)) / u[0] if u[0] > 0 else 0.0
+            x1 -= max(0.0, to_x(x1) - (shape[1] - edge)) / u[0] if u[0] > 0 else 0.0
+        out.append(np.float32([x * u + (y + d * h) * v for x, d in ((x0, -.5), (x1, -.5), (x1, .5), (x0, .5))]))
+    return out
+
+
+def paper(img, quads):
+    """Cover handwriting with the paper around it. Letter by letter it would leave smudges on ruled lines."""
+    region = np.zeros(img.shape[:2], np.uint8)
+    for q in quads:
+        cv2.fillConvexPoly(region, np.round(pad(q, 0.12 * size(q)[1])).astype(np.int32), 1)
+    h = float(np.median([size(q)[1] for q in quads]))
+    x0, y0, x1, y1 = bounds(np.concatenate(quads), img.shape, round(h))
+    roi, region = img[y0:y1, x0:x1], region[y0:y1, x0:x1]
+    k = min(1.0, 24 / h)
+    small = cv2.resize(roi, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    flat = cv2.medianBlur(small, 31)
+    # Ink and rules stand out from the paper around them; leave them out of the average.
+    off = np.abs(small.astype(np.int16) - flat).max(2)
+    free = (off <= max(6, np.median(off) * 1.5)).astype(np.float32)
+    weight = cv2.GaussianBlur(free, (0, 0), 12) + 1e-3
+    even = (cv2.GaussianBlur(small * free[..., None], (0, 0), 12) + flat * 1e-3) / weight[..., None]
+    even = cv2.resize(even, roi.shape[1::-1], interpolation=cv2.INTER_CUBIC)
+    grain = roi - cv2.GaussianBlur(roi, (0, 0), 2).astype(np.float32)
+    even += np.random.default_rng(0).normal(0, min(3.0, float(np.median(np.abs(grain))) * 1.5), roi.shape[:2])[..., None]
+    al = cv2.GaussianBlur(region.astype(np.float32), (0, 0), max(1.0, 0.06 * h))[..., None]
+    al = np.maximum(al, cv2.erode(region, np.ones((3, 3)))[..., None])
+    roi[:] = np.clip(np.round(roi * (1 - al) + even * al), 0, 255).astype(np.uint8)
+
+
+def readable(text, back, least):
+    """The same colour, darker (on light) or lighter (on dark) until its contrast is at least this."""
+    def light(c):
+        c = [x / 255 for x in c]
+        r, g, b = (x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    t, b = np.array(rgb(text), float), light(rgb(back))
+    goal = 0.0 if b > 0.18 else 255.0
+    for k in np.linspace(0, 1, 21):
+        c = t + (goal - t) * k
+        a = light(c)
+        if (max(a, b) + 0.05) / (min(a, b) + 0.05) >= least:
+            break
+    return "#%02X%02X%02X" % tuple(int(round(x)) for x in c)
+
+
 def wrap(words, widths, measure, space):
     """Greedy line breaking. None when the words do not fit."""
     lines, i = [], 0
@@ -292,7 +376,11 @@ def render(img, items, check=lambda: None):
         prepared.append((it, looks))
     for it, looks in prepared:  # erase everything first, so new text is never erased again
         check()
-        erase(img, looks, it["override"].get("background_color"))
+        fill, quads = it["override"].get("background_color"), [x.quad for x in looks]
+        if fill is None and uneven(quads):
+            paper(img, quads)
+        else:
+            erase(img, looks, fill)
     out = []
     for it, looks in prepared:
         check()
@@ -308,8 +396,13 @@ def render(img, items, check=lambda: None):
             v = style.get(key) if v is None else v
             return default if v is None else v
         first = looks[0]
+        loose = uneven([x.quad for x in looks])
         px = float(pick("font_size_px", float(np.median([x.font_size for x in looks]))))
-        if len(looks) > 1 and override.get("font_size_px") is None:
+        if loose:
+            quads = ruled([x.quad for x in looks], img.shape)
+            if override.get("font_size_px") is None:  # the heights of the boxes say little here, their distance does
+                px = min(float(np.median([x.font_size for x in looks])), 0.72 * size(quads[0])[1] / 0.9)
+        elif len(looks) > 1 and override.get("font_size_px") is None:
             mid = [x.quad.mean(0) for x in looks]
             down = (first.quad[3] - first.quad[0]) / max(1e-6, first.h)
             pitch = float(np.median([(b - a) @ down for a, b in zip(mid, mid[1:])]))
@@ -320,12 +413,18 @@ def render(img, items, check=lambda: None):
             slant = style.get("slant_deg") or 12.0
             slant = slant if 5 <= abs(slant) <= 30 else 12.0
         direction = it["direction"] if it["direction"] != "auto" else base_direction(text)
-        quads = shared_edges([x.quad for x in looks]) if len(looks) > 1 else [first.quad]
+        if not loose:
+            quads = shared_edges([x.quad for x in looks]) if len(looks) > 1 else [first.quad]
         got, lines, status = fit(text, [size(q)[0] for q in quads], px, weight, direction)
+        ink = override.get("text_color")
+        if ink is None:
+            ink = readable(pick("text_color", first.text_colour), first.back, 7 if loose else 3)
         for q, look, line in zip(quads, looks, lines):
-            if line:
+            if line and loose:
+                write(img, q, size(q)[1] / 2 + 0.33 * got, line, got, ink, weight, direction, it["align"], slant, pick("underline", False))
+            elif line:
                 # Smaller text keeps the middle of the old line, not its baseline.
-                write(img, q, look.baseline - 0.35 * max(0.0, px - got), line, got, pick("text_color", first.text_colour),
+                write(img, q, look.baseline - 0.35 * max(0.0, px - got), line, got, ink,
                       weight, direction, it["align"], slant, pick("underline", False))
         out.append({"id": it["id"], "status": status, "font_size_px": round(got, 1),
                     "missing_glyphs": missing})
