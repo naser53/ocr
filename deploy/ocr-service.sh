@@ -183,7 +183,9 @@ service() {
 web() {  # HTTPS in front of the service
     local ip=$1 port tls
     if docker inspect "$WEB" >/dev/null 2>&1; then docker rm -f "$WEB" >/dev/null; fi
-    port=443 tls=$'issuer acme {\n\t\t\tprofile shortlived\n\t\t\tdisable_tlsalpn_challenge\n\t\t}\n\t\tissuer internal'
+    # Only the real issuer: with a second one, a single hiccup would bring a self-made certificate for hours.
+    # Caddy itself tries again after 1, 2, 2, 5, 10... minutes.
+    port=443 tls=$'issuer acme {\n\t\t\tprofile shortlived\n\t\t\tdisable_tlsalpn_challenge\n\t\t}'
     if busy 80 || busy 443; then
         port=8443 tls='issuer internal'
         say "Ports 80/443 belong to another program on this server; it is left alone. Using port $port."
@@ -218,16 +220,23 @@ C
         -v "$DIR/web/data:/data" -v "$DIR/web/config:/config" "$CADDY" >/dev/null
     printf '%s\n' "$ip" > "$STATE/ip"
     printf '%s\n' "$port" > "$STATE/port"
-    local i
-    for i in $(seq 60); do
+
+    if [ "$port" != 443 ]; then
+        for _ in $(seq 20); do
+            curl -fsk --noproxy '*' -m 5 --connect-to "$ip:$port:127.0.0.1:$port" "https://$ip:$port/v1/health" >/dev/null && return
+            sleep 1
+        done
+        docker logs --tail 20 "$WEB" >&2
+        die "HTTPS does not answer."
+    fi
+    say "Waiting for the certificate; this can take up to 6 minutes."
+    for _ in $(seq 120); do
         trusted "$ip" "$port" && return
-        [ "$i" -ge 5 ] && [ "$port" != 443 ] && break
-        sleep 2
+        [ "$(docker inspect -f '{{.State.Restarting}}' "$WEB")" = false ] || { docker logs --tail 20 "$WEB" >&2; die "HTTPS does not start."; }
+        sleep 3
     done
-    curl -fsk --noproxy '*' -m 5 --connect-to "$ip:$port:127.0.0.1:$port" "https://$ip:$port/v1/health" >/dev/null ||
-        { docker logs --tail 20 "$WEB" >&2; die "HTTPS does not answer."; }
-    [ "$port" != 443 ] || { say "No trusted certificate yet. What happened:"
-        docker logs "$WEB" 2>&1 | grep -E 'acme|obtain' | grep -v 'creating new account' | cut -c1-700 | tail -n 14; }
+    say "No certificate yet. What happened:"
+    docker logs "$WEB" 2>&1 | grep -E 'acme|obtain' | grep -v 'creating new account' | cut -c1-700 | tail -n 14
 }
 
 trusted() { curl -fs --noproxy '*' -m 5 --connect-to "$1:$2:127.0.0.1:$2" "https://$1:$2/v1/health" >/dev/null; }
@@ -252,8 +261,9 @@ status() {
         say "Address from outside:        $url"
         if trusted "$ip" "$port"; then say "Certificate: trusted everywhere."
         elif [ "$port" = 443 ]; then
-            say "Certificate: temporary, NOT trusted yet. Ports 80 and 443 must be open in the provider's firewall"
-            say "(Oracle Cloud: Security List). It is retried automatically; or run the installation again."
+            say "Certificate: not there yet, so the outside address does not work. It is retried automatically."
+            say "Do not run the installation again and again: only 5 certificates per week are given out for an address."
+            say "Details: sudo docker logs --tail 20 $WEB"
         else
             say "Certificate: self-made. Clients must trust this file: $DIR/web/data/caddy/pki/authorities/local/root.crt"
         fi
