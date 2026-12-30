@@ -340,6 +340,16 @@ model_file() {  # CHECKSUM NAME
     mv "$to.part" "$to"
 }
 
+fast_file() {  # CHECKSUM NAME: downloads it and stores it in the format that is fastest here (ocr_service/shrink.py)
+    local dir=$DIR/llm
+    [ -s "$dir/fast-$2.gguf" ] && return
+    model_file "$1" "$2.gguf"
+    # shellcheck disable=SC2086
+    docker run --rm --user 0 -v "$dir:/m" ${OCR_RUN_OPTIONS:-} "$IMAGE:current" sh -c \
+        "pip install -q --root-user-action=ignore --disable-pip-version-check gguf==0.19.0 && PYTHONPATH=/app python -m ocr_service.shrink /m/$2.gguf /m/fast-$2.gguf $2" ||
+        { rm -f "$dir/fast-$2.gguf.part"; die "preparing the model failed; run the same command again."; }
+}
+
 restart_service() {  # with the settings as they are now
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     run_service "$IMAGE:current"
@@ -360,19 +370,19 @@ handwriting() {
     need_root
     [ -e "$STATE/before" ] || die "install the service first."
     case ${1:-} in on) ;; off) handwriting_off; say "Handwriting is off and its files are gone."; return ;; *) die "usage: handwriting on|off" ;; esac
-    [ -e "$DIR/src/ocr_service/engines/handwriting.py" ] || die "update the service first (run the installation again)."
+    [ -e "$DIR/src/ocr_service/shrink.py" ] || die "update the service first (run the installation again)."
     start_docker
     if ! docker inspect "$LLM" >/dev/null 2>&1; then
         local free mem
         free=$(df -Pm "$DIR" | awk 'NR == 2 {print $4}')
         mem=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
-        [ "$free" -ge 5000 ] || [ -s "$DIR/llm/eyes.gguf" ] || die "5 GB of free disk space is needed; there are $free MB."
+        [ "$free" -ge 5000 ] || [ -s "$DIR/llm/fast-eyes.gguf" ] || die "5 GB of free disk space is needed; there are $free MB."
         [ "$mem" -ge 4500 ] || die "about 4500 MB of free memory is needed; there are $mem MB."
     fi
-    step "Downloading the handwriting model (2 GB) and its program (1.3 GB on the disk), once"
+    step "Downloading the handwriting model (2 GB) and its program (1.3 GB on the disk), once. Some minutes without a message are normal"
     install -d -m 755 "$DIR/llm"
-    model_file "$LLM_MODEL" model.gguf
-    model_file "$LLM_EYES" eyes.gguf
+    fast_file "$LLM_MODEL" model
+    fast_file "$LLM_EYES" eyes
     pull "$LLM_IMAGE"
     step "Starting it"
     note "container $LLM"
@@ -381,7 +391,7 @@ handwriting() {
     docker run -d --name "$LLM" --network "$NET" --restart unless-stopped --read-only --tmpfs /tmp:size=64m \
         --user 10001 --cap-drop ALL --security-opt no-new-privileges --memory 4500m --cpu-shares 128 --pids-limit 256 \
         --log-opt max-size=2m --log-opt max-file=2 -v "$DIR/llm:/models:ro" "$LLM_IMAGE" \
-        -m /models/model.gguf --mmproj /models/eyes.gguf -t "$(nproc)" -np 1 -c 4096 --cache-ram 0 --no-ui --offline >/dev/null
+        -m /models/fast-model.gguf --mmproj /models/fast-eyes.gguf -t "$(nproc)" -np 1 -c 4096 --cache-ram 0 --no-ui --offline >/dev/null
     local up=no
     for _ in $(seq 180); do
         docker exec "$LLM" curl -fs http://127.0.0.1:8080/health >/dev/null 2>&1 && { up=yes; break; }
@@ -392,6 +402,7 @@ handwriting() {
     if ! grep -q '^OCR_HANDWRITING_URL=' "$DIR/config/env"; then
         printf 'OCR_HANDWRITING_URL=http://%s:8080\n' "$LLM" >> "$DIR/config/env"
     fi
+    rm -f "$DIR/llm/model.gguf" "$DIR/llm/eyes.gguf"  # the downloaded form; only the fast one is used
     restart_service
     step "Test (up to a few minutes)"
     docker exec "$NAME" python -m ocr_service.selftest handwriting ||

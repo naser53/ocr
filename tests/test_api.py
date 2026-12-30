@@ -305,7 +305,7 @@ def test_handwriting(slow):
     assert c.get("/v1/health").json()["handwriting"] == {"ready": True, "running": 0, "waiting": 0}
     r = post(c, "/v1/extract", image(size=(2000, 1000)), HAND).json()
     assert (r["text"], r["truncated"], r["engine"]["name"]) == ("Hello, Zach", False, "handwriting")
-    assert llm.asked == [(1024, 512)]
+    assert llm.asked == [(896, 448)]
     llm.end = "length"
     assert post(c, "/v1/extract", options=HAND).json()["truncated"] is True
     assert post(c, "/v1/ocr", options=HAND).json()["error"]["code"] == "engine_not_supported"

@@ -17,7 +17,7 @@ from .base import EngineError
 
 PROMPT = ("Transcribe all text in this image exactly as written, line by line. Keep spelling mistakes. "
           "Output only the text.")
-SIDE = 1024  # smaller is faster, but then whole sentences get invented
+SIDE = 896  # as exact as 1024 on six real pictures and a quarter faster; much smaller ones get invented sentences
 MAX_TOKENS = 1500
 
 
