@@ -13,6 +13,7 @@ DIR=/opt/ocr-service
 STATE=$DIR/state
 NAME=ocr-service
 WEB=ocr-service-web
+ACME=ocr-service-acme
 NET=ocr-service
 IMAGE=ocr-service
 DOCKER_DIRS="/var/lib/docker /var/lib/containerd /var/lib/cni /etc/docker /etc/containerd /etc/cni /opt/containerd /opt/cni"
@@ -177,6 +178,7 @@ service() {
         fi
         die "the service does not work."
     fi
+    docker rm -f "$ACME" >/dev/null 2>&1 || true  # web() starts it again with the new image
     if docker image inspect "$IMAGE:previous" >/dev/null 2>&1; then docker rmi "$IMAGE:previous" >/dev/null; fi
 }
 
@@ -184,7 +186,6 @@ web() {  # HTTPS in front of the service
     local ip=$1 port tls
     if docker inspect "$WEB" >/dev/null 2>&1; then docker rm -f "$WEB" >/dev/null; fi
     # Only the real issuer: with a second one, a single hiccup would bring a self-made certificate for hours.
-    # Caddy itself tries again after 1, 2, 2, 5, 10... minutes.
     port=443 tls=$'issuer acme {\n\t\t\tprofile shortlived\n\t\t\tdisable_tlsalpn_challenge\n\t\t}'
     if busy 80 || busy 443; then
         port=8443 tls='issuer internal'
@@ -213,10 +214,21 @@ https://$ip:$port {
 C
     pull "$CADDY"
     note "container $WEB"
-    local ports=(-p "$port:$port")
-    [ "$port" = 443 ] && ports+=(-p 80:80)
+    local options=(-p "$port:$port")
+    docker rm -f "$ACME" >/dev/null 2>&1 || true
+    if [ "$port" = 443 ]; then
+        options+=(-p 80:80 -e "HTTPS_PROXY=http://$ACME:3128")
+        note "container $ACME"
+        docker run -d --name "$ACME" --network "$NET" --restart unless-stopped --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --memory 64m --log-opt max-size=1m "$IMAGE:current" \
+            python -m ocr_service.slow_proxy >/dev/null
+        for _ in $(seq 30); do  # it must listen before Caddy asks
+            docker exec "$ACME" python -c 'import socket; socket.create_connection(("127.0.0.1", 3128), 2)' 2>/dev/null && break
+            sleep 1
+        done
+    fi
     docker run -d --name "$WEB" --network "$NET" --restart unless-stopped --cap-drop ALL --cap-add NET_BIND_SERVICE \
-        --cap-add DAC_OVERRIDE --memory 256m --log-opt max-size=5m --log-opt max-file=2 "${ports[@]}" -v "$DIR/web/Caddyfile:/etc/caddy/Caddyfile:ro" \
+        --cap-add DAC_OVERRIDE --memory 256m --log-opt max-size=5m --log-opt max-file=2 "${options[@]}" -v "$DIR/web/Caddyfile:/etc/caddy/Caddyfile:ro" \
         -v "$DIR/web/data:/data" -v "$DIR/web/config:/config" "$CADDY" >/dev/null
     printf '%s\n' "$ip" > "$STATE/ip"
     printf '%s\n' "$port" > "$STATE/port"
@@ -230,10 +242,14 @@ C
         die "HTTPS does not answer."
     fi
     say "Waiting for the certificate; this can take up to 6 minutes."
-    for _ in $(seq 120); do
-        trusted "$ip" "$port" && return
-        [ "$(docker inspect -f '{{.State.Restarting}}' "$WEB")" = false ] || { docker logs --tail 20 "$WEB" >&2; die "HTTPS does not start."; }
-        sleep 3
+    local try
+    for try in 1 2 3 4; do
+        for _ in $(seq 30); do
+            trusted "$ip" "$port" && return
+            grep -q '"job failed"' <<< "$(docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' "$WEB")" "$WEB" 2>&1)" && break
+            sleep 3
+        done
+        [ "$try" = 4 ] || { say "  attempt $try did not work, trying again"; sleep 15; docker restart "$WEB" >/dev/null; }
     done
     say "No certificate yet. What happened:"
     docker logs "$WEB" 2>&1 | grep -E 'acme|obtain' | grep -v 'creating new account' | cut -c1-700 | tail -n 14
@@ -261,7 +277,7 @@ status() {
         say "Address from outside:        $url"
         if trusted "$ip" "$port"; then say "Certificate: trusted everywhere."
         elif [ "$port" = 443 ]; then
-            say "Certificate: not there yet, so the outside address does not work. It is retried automatically."
+            say "Certificate: not there yet, so the outside address does not work."
             say "Do not run the installation again and again: only 5 certificates per week are given out for an address."
             say "Details: sudo docker logs --tail 20 $WEB"
         else
@@ -411,7 +427,7 @@ uninstall() {
     local left=0
     [ ! -e "$DIR" ] && [ ! -e "$COMMAND" ] || { say "files are left"; left=1; }
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-        docker ps -a --format '{{.Names}}' | grep -E "^($NAME|$WEB)$" && left=1
+        docker ps -a --format '{{.Names}}' | grep -E "^($NAME|$WEB|$ACME)$" && left=1
         docker images --format '{{.Repository}}' | grep -x "$IMAGE" && left=1
         docker network ls --format '{{.Name}}' | grep -x "$NET" && left=1
     fi
