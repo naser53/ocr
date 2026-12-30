@@ -330,7 +330,7 @@ add_key() {
 model_file() {  # CHECKSUM NAME
     local to=$DIR/llm/$2 token
     [ -s "$to" ] && return
-    if echo "$1  $to.part" | sha256sum -c --status 2>/dev/null; then mv "$to.part" "$to"; chmod 644 "$to"; return; fi
+    if [ -s "$to.part" ] && echo "$1  $to.part" | sha256sum -c --status; then mv "$to.part" "$to"; chmod 644 "$to"; return; fi
     token=$(curl -fsSL --retry 4 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$LLM_REPO:pull" |
         sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
     curl -fsSL --retry 4 -C - -H "Authorization: Bearer $token" -o "$to.part" "https://registry-1.docker.io/v2/$LLM_REPO/blobs/sha256:$1" ||
