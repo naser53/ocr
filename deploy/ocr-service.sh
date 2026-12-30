@@ -2,6 +2,7 @@
 # Install, update, check and completely remove the OCR service on a Debian or Ubuntu server.
 #   ocr-service.sh install PUBLIC_IP    HTTPS on the IP address, plus a local address
 #   ocr-service.sh install local        local address only
+#   ocr-service.sh handwriting on|off   exact but slow reading of handwriting (Qwen3-VL 2B; 5 GB disk, 4.5 GB memory)
 #   ocr-service.sh status | keys | add-key NAME | uninstall [--yes]
 # Everything lives in /opt/ocr-service. What the server had before is written down first, so that uninstall removes
 # only what the installation added.
@@ -14,6 +15,7 @@ STATE=$DIR/state
 NAME=ocr-service
 WEB=ocr-service-web
 ACME=ocr-service-acme
+LLM=ocr-service-llm
 NET=ocr-service
 IMAGE=ocr-service
 DOCKER_DIRS="/var/lib/docker /var/lib/containerd /var/lib/cni /etc/docker /etc/containerd /etc/cni /opt/containerd /opt/cni"
@@ -22,6 +24,11 @@ REPO=${OCR_REPO:-naser53/ocr}
 REF=${OCR_REF:-claude/gifted-wozniak-kq1z7b}
 BASE=${OCR_BASE:-ubuntu:24.04}
 CADDY=${OCR_CADDY:-caddy:2.11}
+# llama.cpp b13810 (x86-64 and ARM) and the model files, each pinned by its checksum
+LLM_IMAGE=ghcr.io/ggml-org/llama.cpp@sha256:78a923e719db95803ffc5d1ab7f2c34e75eaebf12aad0d22e4eeb2ecc6d1c97c
+LLM_REPO=ai/qwen3-vl
+LLM_MODEL=e5a6163efa0760ccf173d10d933d8ddc73f4c892f3b39ec5f281c999a1c9c8be
+LLM_EYES=cd5a851d3928697fa1bd76d459d2cc409b6cf40c9d9682b2f5c8e7c6a9f9630f
 LOCAL_PORT=${OCR_LOCAL_PORT:-$(cat "$STATE/local_port" 2>/dev/null || echo 8480)}
 
 say() { printf '%s\n' "$*"; }
@@ -307,7 +314,7 @@ install_all() {
     step "Done"
     status
     if [ -e "$STATE/new-keys" ]; then show_keys; rm -f "$STATE/new-keys"; else say "The API keys are unchanged; to see them: sudo ocr-service keys"; fi
-    say "Later:  sudo ocr-service status | keys | add-key NAME | uninstall"
+    say "Later:  sudo ocr-service status | keys | add-key NAME | handwriting on | uninstall"
 }
 
 add_key() {
@@ -318,6 +325,78 @@ add_key() {
     docker restart "$NAME" >/dev/null
     healthy || die "the service does not start."
     grep "^$1:" "$DIR/config/keys"
+}
+
+model_file() {  # CHECKSUM NAME
+    local to=$DIR/llm/$2 token
+    [ -s "$to" ] && return
+    if echo "$1  $to.part" | sha256sum -c --status 2>/dev/null; then mv "$to.part" "$to"; chmod 644 "$to"; return; fi
+    token=$(curl -fsSL --retry 4 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$LLM_REPO:pull" |
+        sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    curl -fsSL --retry 4 -C - -H "Authorization: Bearer $token" -o "$to.part" "https://registry-1.docker.io/v2/$LLM_REPO/blobs/sha256:$1" ||
+        die "the download of the model broke off; run the same command again, it goes on from there."
+    if ! echo "$1  $to.part" | sha256sum -c --status; then rm -f "$to.part"; die "the model file is damaged; run the same command again."; fi
+    chmod 644 "$to.part"
+    mv "$to.part" "$to"
+}
+
+restart_service() {  # with the settings as they are now
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    run_service "$IMAGE:current"
+    healthy || die "the service does not start."
+}
+
+handwriting_off() {
+    docker rm -f "$LLM" >/dev/null 2>&1 || true
+    rm -rf "$DIR/llm"
+    if grep -q '^OCR_HANDWRITING_URL=' "$DIR/config/env"; then
+        sed -i '/^OCR_HANDWRITING_URL=/d' "$DIR/config/env"
+        restart_service
+    fi
+    if added "image $LLM_IMAGE"; then docker rmi "$LLM_IMAGE" >/dev/null 2>&1 || true; fi
+}
+
+handwriting() {
+    need_root
+    [ -e "$STATE/before" ] || die "install the service first."
+    case ${1:-} in on) ;; off) handwriting_off; say "Handwriting is off and its files are gone."; return ;; *) die "usage: handwriting on|off" ;; esac
+    [ -e "$DIR/src/ocr_service/engines/handwriting.py" ] || die "update the service first (run the installation again)."
+    start_docker
+    if ! docker inspect "$LLM" >/dev/null 2>&1; then
+        local free mem
+        free=$(df -Pm "$DIR" | awk 'NR == 2 {print $4}')
+        mem=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
+        [ "$free" -ge 5000 ] || [ -s "$DIR/llm/eyes.gguf" ] || die "5 GB of free disk space is needed; there are $free MB."
+        [ "$mem" -ge 4500 ] || die "about 4500 MB of free memory is needed; there are $mem MB."
+    fi
+    step "Downloading the handwriting model (2 GB) and its program (1.3 GB on the disk), once"
+    install -d -m 755 "$DIR/llm"
+    model_file "$LLM_MODEL" model.gguf
+    model_file "$LLM_EYES" eyes.gguf
+    pull "$LLM_IMAGE"
+    step "Starting it"
+    note "container $LLM"
+    docker rm -f "$LLM" >/dev/null 2>&1 || true
+    # No port to the outside. A small share of the processor: the fast engine goes first.
+    docker run -d --name "$LLM" --network "$NET" --restart unless-stopped --read-only --tmpfs /tmp:size=64m \
+        --user 10001 --cap-drop ALL --security-opt no-new-privileges --memory 4500m --cpu-shares 128 --pids-limit 256 \
+        --log-opt max-size=2m --log-opt max-file=2 -v "$DIR/llm:/models:ro" "$LLM_IMAGE" \
+        -m /models/model.gguf --mmproj /models/eyes.gguf -t "$(nproc)" -np 1 -c 4096 --cache-ram 0 --no-ui --offline >/dev/null
+    local up=no
+    for _ in $(seq 180); do
+        docker exec "$LLM" curl -fs http://127.0.0.1:8080/health >/dev/null 2>&1 && { up=yes; break; }
+        [ "$(docker inspect -f '{{.State.Restarting}}' "$LLM")" = false ] || break
+        sleep 1
+    done
+    if [ $up = no ]; then docker logs --tail 20 "$LLM" >&2; handwriting_off; die "the model does not start; handwriting stays off."; fi
+    if ! grep -q '^OCR_HANDWRITING_URL=' "$DIR/config/env"; then
+        printf 'OCR_HANDWRITING_URL=http://%s:8080\n' "$LLM" >> "$DIR/config/env"
+    fi
+    restart_service
+    step "Test (up to a few minutes)"
+    docker exec "$NAME" python -m ocr_service.selftest handwriting ||
+        { docker logs --tail 20 "$LLM" >&2; handwriting_off; die "the test failed; handwriting is off again."; }
+    say "Handwriting is on. To remove it: sudo ocr-service handwriting off"
 }
 
 remove_docker() {
@@ -427,7 +506,7 @@ uninstall() {
     local left=0
     [ ! -e "$DIR" ] && [ ! -e "$COMMAND" ] || { say "files are left"; left=1; }
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-        docker ps -a --format '{{.Names}}' | grep -E "^($NAME|$WEB|$ACME)$" && left=1
+        docker ps -a --format '{{.Names}}' | grep -E "^($NAME|$WEB|$ACME|$LLM)$" && left=1
         docker images --format '{{.Repository}}' | grep -x "$IMAGE" && left=1
         docker network ls --format '{{.Name}}' | grep -x "$NET" && left=1
     fi
@@ -445,7 +524,8 @@ main() {
         status) need_root; status ;;
         keys) need_root; show_keys ;;
         add-key) add_key "$@" ;;
-        *) sed -n '2,8p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 1 ;;
+        handwriting) handwriting "$@" ;;
+        *) sed -n '2,9p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
 }
 

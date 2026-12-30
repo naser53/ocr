@@ -1,9 +1,11 @@
 import base64
+import http.server
 import io
 import json
 import threading
 import time
 
+import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +14,7 @@ from PIL import Image
 from ocr_service.app import create_app
 from ocr_service.config import Config
 from ocr_service.engines.base import Line, Word
+from ocr_service.engines.handwriting import Handwriting, upright
 from ocr_service.style import unknown_style, value
 
 GAP, CHAT, ADMIN = "gap-key-0123456789", "chat-key-0123456789", "admin-key-0123456789"
@@ -253,3 +256,106 @@ def test_render_needs_items_with_own_ids(make):
     item = {"id": "a", "polygon": BOX, "text": "x"}
     check_error(post(c, "/v1/render", options={"items": [item, item]}), 400, "invalid_options")
     check_error(post(c, "/v1/render", options={"items": [item]}, headers={}), 401, "unauthorized")
+
+
+class Llm(http.server.BaseHTTPRequestHandler):
+    """A llama.cpp server: streams the words of `said`."""
+    said, end, status, asked = ["Hello, ", "Zach"], "stop", 200, []
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        url = body["messages"][0]["content"][0]["image_url"]["url"]
+        type(self).asked.append(Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2]))).size)
+        self.send_response(self.status)
+        self.end_headers()
+        for w in self.said:
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": w}, "finish_reason": None}]}).encode() + b"\n\n")
+        if self.end:
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": self.end}]}).encode() + b"\n\ndata: [DONE]\n\n")
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def slow(tmp_path):
+    kind = type("L", (Llm,), {"asked": []})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), kind)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    fast = Fake()
+    engine = Handwriting(f"http://127.0.0.1:{server.server_port}", fast, 20)
+    cfg = Config(keys={"gap": GAP}, data=str(tmp_path), slow_waiting=0)
+    with TestClient(create_app(cfg, lambda _: {"paddle": fast, "handwriting": engine}, lambda _: None), raise_server_exceptions=False) as c:
+        while c.get("/v1/health").status_code != 200:
+            time.sleep(0.01)
+        yield c, kind, fast
+    server.shutdown()
+    server.server_close()
+
+
+HAND = {"engine": "handwriting", "cache": False}
+
+
+def test_handwriting(slow):
+    c, llm, fast = slow
+    assert c.get("/v1/health").json()["handwriting"] == {"ready": True, "running": 0, "waiting": 0}
+    r = post(c, "/v1/extract", image(size=(2000, 1000)), HAND).json()
+    assert (r["text"], r["truncated"], r["engine"]["name"]) == ("Hello, Zach", False, "handwriting")
+    assert llm.asked == [(1024, 512)]
+    llm.end = "length"
+    assert post(c, "/v1/extract", options=HAND).json()["truncated"] is True
+    assert post(c, "/v1/ocr", options=HAND).json()["error"]["code"] == "engine_not_supported"
+
+
+def test_handwriting_needs_lines(slow, monkeypatch):
+    c, llm, fast = slow
+    monkeypatch.setattr(Fake, "__call__", lambda self, img, merge=True, check=None: [])
+    assert post(c, "/v1/extract", options=HAND).json()["text"] == ""
+    assert llm.asked == []
+
+
+@pytest.mark.parametrize("change", [{"status": 500}, {"end": None}])
+def test_handwriting_failure(slow, change):
+    c, llm, _ = slow
+    for k, v in change.items():
+        setattr(llm, k, v)
+    assert post(c, "/v1/extract", options=HAND).json()["error"]["code"] == "engine_error"
+
+
+def test_handwriting_is_not_everywhere(make):
+    c, _ = make()
+    assert post(c, "/v1/extract", options=HAND).json()["error"]["code"] == "engine_not_supported"
+    assert "handwriting" not in c.get("/v1/health").json()
+
+
+def test_handwriting_does_not_block_the_fast_engine(slow):
+    c, llm, fast = slow
+    gate = threading.Event()
+    wait = llm.do_POST
+    llm.do_POST = lambda self: (gate.wait(10), wait(self))[1]
+    t = threading.Thread(target=lambda: post(c, "/v1/extract", options=HAND))
+    t.start()
+    while not c.get("/v1/health").json()["handwriting"]["running"]:
+        time.sleep(0.01)
+    assert post(c, "/v1/extract").status_code == 200
+    assert post(c, "/v1/extract", options=HAND).json()["error"]["code"] == "busy"
+    gate.set()
+    t.join()
+
+
+@pytest.mark.parametrize("a", [20, 90, 180, -90])
+def test_upright(a):
+    img = np.full((600, 800, 3), 255, np.uint8)
+    cv2.putText(img, "HELLO", (200, 320), 0, 3, (0, 0, 0), 8)
+    m = cv2.getRotationMatrix2D((400, 300), -a, 1)  # turned clockwise by a
+    turned = cv2.warpAffine(img, m, (800, 600), borderValue=(255, 255, 255))
+    q = (quad(200, 250, 480, 330) @ m[:, :2].T + m[:, 2]).astype(np.float32)
+    out = upright(turned, [q])
+    ys, xs = np.where(out[:, :, 0] < 128)
+    assert 200 < np.ptp(xs) and np.ptp(ys) < 90
+    ref = img[230:350, 180:500]
+    assert cv2.matchTemplate(out, ref[20:100, 20:300], cv2.TM_CCOEFF_NORMED).max() > 0.85

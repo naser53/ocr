@@ -28,7 +28,7 @@ from .jobs import Busy, Jobs
 from .render import render
 from .store import Cache, Usage
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 log = logging.getLogger("ocr")
 
 # code: (HTTP status, retryable)
@@ -48,7 +48,7 @@ class ApiError(Exception):
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    engine: Literal["default", "paddle", "nvidia-ocr", "nvidia-parse"] = "default"
+    engine: Literal["default", "paddle", "handwriting", "nvidia-ocr", "nvidia-parse"] = "default"
     cache: StrictBool = True
 
 
@@ -139,7 +139,11 @@ class RenderOptions(BaseModel):
 
 def default_engines(cfg):
     from .engines.ppocr import PPOCR
-    return {"paddle": PPOCR(cfg.models, cfg.threads)}
+    found = {"paddle": PPOCR(cfg.models, cfg.threads)}
+    if cfg.slow_url:
+        from .engines.handwriting import Handwriting
+        found["handwriting"] = Handwriting(cfg.slow_url, found["paddle"], cfg.slow_timeout)
+    return found
 
 
 def default_styler(cfg):
@@ -150,6 +154,7 @@ def default_styler(cfg):
 def create_app(cfg=None, engines=default_engines, styler=default_styler):
     cfg = cfg or Config.from_env()
     jobs, cache = Jobs(cfg.workers, cfg.max_waiting), Cache(cfg.cache_ttl)
+    slow_jobs = Jobs(1, cfg.slow_waiting)  # of its own, so that handwriting never holds up the fast engine
     state = {"status": "starting", "engines": {}}
 
     @contextlib.asynccontextmanager
@@ -173,6 +178,7 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
         yield
         task.cancel()
         jobs.close()
+        slow_jobs.close()
         state["usage"].close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -274,13 +280,14 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
         finally:
             await asyncio.to_thread(state["usage"].add, name, kind, *([] if ok else ["errors"]))
 
-    async def run(request, work, began):
+    async def run(request, work, began, slow=False):
+        limit = cfg.slow_timeout if slow else cfg.timeout
         try:
-            return await jobs.run(work, began + cfg.timeout)
+            return await (slow_jobs if slow else jobs).run(work, began + limit)
         except Busy:
             raise ApiError("busy", "The queue is full, try again later.") from None
         except DeadlineExceeded:
-            raise ApiError("timeout", f"Not finished within {cfg.timeout:g} seconds.") from None
+            raise ApiError("timeout", f"Not finished within {limit:g} seconds.") from None
         except ImageError as e:
             raise ApiError(e.code, str(e)) from None
         except EngineError:
@@ -303,7 +310,7 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
                     img = decode(data, cfg.max_pixels)
                     check()
                     return make(engine, img, opts, check)
-                body = await run(request, work, began)
+                body = await run(request, work, began, chosen == "handwriting")
                 if opts.cache:
                     cache.put(key, body)
             return reply(request, {"engine": {"name": engine.name, "model": engine.model}, "cached": hit,
@@ -311,8 +318,12 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
 
     @app.post("/v1/extract")
     async def extract(request: Request):
-        return await recognise(request, "extract", Options, lambda engine, img, o, check: {
-            "text": result.text_of(result.arranged(engine(img, check=check)))})
+        def read(engine, img, o, check):
+            if engine.name == "handwriting":
+                text, cut = engine.read(img, check)
+                return {"text": text, "truncated": cut}
+            return {"text": result.text_of(result.arranged(engine(img, check=check)))}
+        return await recognise(request, "extract", Options, read)
 
     def read_page(engine, img, o, check):
         lines = engine(img, merge=o.merge_fragments, check=check)
@@ -352,10 +363,13 @@ def create_app(cfg=None, engines=default_engines, styler=default_styler):
 
     @app.get("/v1/health")
     async def health():
+        slow = state["engines"].get("handwriting")
+        extra = {} if slow is None else {"handwriting": {
+            "ready": await asyncio.to_thread(slow.ready), "running": slow_jobs.running, "waiting": slow_jobs.waiting}}
         return JSONResponse({
             "status": state["status"], "api_version": "1", "service_version": VERSION,
             "accepting": state["status"] == "ok" and jobs.accepting,
-            "queue": {"running": jobs.running, "waiting": jobs.waiting, "max_waiting": cfg.max_waiting}},
+            "queue": {"running": jobs.running, "waiting": jobs.waiting, "max_waiting": cfg.max_waiting}, **extra},
             200 if state["status"] == "ok" else 503)
 
     def period(request):

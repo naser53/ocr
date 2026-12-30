@@ -51,6 +51,9 @@ class Config:
     max_pixels: int = 20_000_000
     timeout: float = 60.0
     cache_ttl: float = 600.0
+    slow_url: str = ""  # the llama.cpp server for handwriting; empty: not installed
+    slow_timeout: float = 300.0
+    slow_waiting: int = 3
 
     @classmethod
     def from_env(cls):
@@ -78,4 +81,7 @@ class Config:
             max_bytes=int(number("OCR_MAX_MB", 10, 0.1, 100, float) * 1024 * 1024),
             max_pixels=int(number("OCR_MAX_MEGAPIXELS", 20, 0.1, 100, float) * 1e6),
             timeout=number("OCR_TIMEOUT", cls.timeout, 1, 600, float),
-            cache_ttl=number("OCR_CACHE_SECONDS", cls.cache_ttl, 0, 86400, float))
+            cache_ttl=number("OCR_CACHE_SECONDS", cls.cache_ttl, 0, 86400, float),
+            slow_url=os.environ.get("OCR_HANDWRITING_URL", ""),
+            slow_timeout=number("OCR_HANDWRITING_TIMEOUT", cls.slow_timeout, 10, 1800, float),
+            slow_waiting=number("OCR_HANDWRITING_WAITING", cls.slow_waiting, 0, 100))
